@@ -83,4 +83,10 @@ std::string get_payload(const std::string& s, const std::string& k, const std::s
   return def;
 }
 
+std::string echo_generations(const std::string& request_payload) {
+  std::string s;
+  for (const char* key : {"sgen", "rgen", "agen", "hgen"}) set_payload(s, key, get_payload(request_payload, key));
+  return s;
+}
+
 }  // namespace replicafabric

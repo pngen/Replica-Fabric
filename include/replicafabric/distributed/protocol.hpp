@@ -9,6 +9,11 @@
 // CoordinatorEpoch -> WorkerBootId -> ReplicaSetGeneration -> ReplicaGeneration
 // -> ArtifactGeneration -> HealthGeneration -> AttemptId. Stale messages are
 // rejected and never mutate authoritative state.
+//
+// The three generations travel in the payload: a WARM or HEALTH request carries
+// the lines sgen, rgen, agen and hgen of the replica it addresses, and every
+// report about that replica (WARM_DONE, HEALTH, READINESS) repeats them.
+// EXECUTE_RESULT is matched to the forwarded work by its AttemptId.
 
 #include <replicafabric/core/identity_kinds.hpp>
 #include <replicafabric/core/time.hpp>
@@ -65,5 +70,8 @@ bool decode_message(const std::vector<std::uint8_t>& bytes, Message& out);
 // Text payload helpers (single-line values).
 void set_payload(std::string& s, const std::string& k, const std::string& v);
 std::string get_payload(const std::string& s, const std::string& k, const std::string& def = "");
+
+// The generation lines of a request, for the report that answers it.
+std::string echo_generations(const std::string& request_payload);
 
 }  // namespace replicafabric

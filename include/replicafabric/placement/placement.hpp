@@ -51,6 +51,7 @@ struct PlacedReplica {
   std::string numa;
   std::string device_id;
   std::vector<std::string> failure_domain_labels;
+  std::string rack;  // physical rack label, as in PlacementHost
 };
 
 struct PlacementFactor {

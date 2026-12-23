@@ -289,3 +289,66 @@ RF_TEST_CASE(snapshot_recovers_after_invalid_confidence_report) {
   RF_CHECK(ctrl.find_set(s.id) == nullptr);
   RF_CHECK(recover_into(make_snapshot(ctrl), c2, &err));
 }
+
+// After a recovery the controller runs under a fresh epoch and mints identities
+// that do not repeat those of the recorded past, even with the same seed.
+RF_TEST_CASE(recovery_starts_a_new_epoch_and_new_identities) {
+  ReplicaSetController ctrl(3);
+  build_controller(ctrl);
+  const auto bytes = make_snapshot(ctrl);
+  const ReplicaState& old = ctrl.replicas().begin()->second;
+  ReplicaSetController c2(3);
+  RF_CHECK(recover_into(bytes, c2));
+  RF_CHECK(!c2.epoch().is_null());
+  RF_CHECK(c2.epoch() != ctrl.epoch());
+  const ReplicaSetState& set = c2.sets().begin()->second;
+  const WorkerRegistration& w = c2.workers().begin()->second;
+  const ReplicaId fresh = ReplicaId::random(g_rng);
+  RF_CHECK(c2.provision_replica(fresh, set.id, w.worker_id, old.compatibility, w.inventory.devices[0], 1024, 0, 0).ok());
+  RF_CHECK(c2.find_replica(fresh)->generation != old.generation);
+}
+
+// A worker that lived through the coordinator's restart takes its replicas back
+// and they can serve again, but only after new warming, health and readiness.
+RF_TEST_CASE(recovered_replica_returns_with_its_worker) {
+  ReplicaSetController ctrl(3);
+  build_controller(ctrl);
+  const auto bytes = make_snapshot(ctrl);
+  const ReplicaState old = ctrl.replicas().begin()->second;
+  const WorkerRegistration worker = ctrl.workers().begin()->second;
+  {
+    ReplicaSetController c2(4);
+    RF_CHECK(recover_into(bytes, c2));
+    RF_CHECK(c2.register_worker(worker, 0, 0).ok());
+    const ReplicaState* r = c2.find_replica(old.id);
+    RF_REQUIRE(r != nullptr);
+    RF_CHECK(r->boot_id == worker.boot_id);
+    RF_CHECK(r->lifecycle == ReplicaLifecycle::STARTING);
+    RF_CHECK(!c2.servable(old.id).eligible);
+    RF_CHECK(c2.promote_replica(old.id, PromotionState::PRIMARY, worker.worker_id, worker.boot_id, 0, 0).rejected());
+
+    // Evidence from before the restart is stale.
+    HealthEvidence he;
+    he.state = HealthState::HEALTHY;
+    he.kind = HealthEvidenceKind::REPORTED;
+    he.source = "probe";
+    he.generation = old.health_generation;
+    RF_CHECK(c2.report_health(old.id, he, worker.worker_id, worker.boot_id, 0).rejected());
+
+    he.generation = r->health_generation;
+    RF_CHECK(c2.warm_replica(old.id, old.warming_record, worker.worker_id, worker.boot_id, 0).ok());
+    RF_CHECK(c2.report_health(old.id, he, worker.worker_id, worker.boot_id, 0).ok());
+    RF_CHECK(c2.report_readiness(old.id, old.readiness_record, worker.worker_id, worker.boot_id, 0).ok());
+    RF_CHECK(c2.promote_replica(old.id, PromotionState::PRIMARY, worker.worker_id, worker.boot_id, 0, 0).ok());
+    RF_CHECK(c2.servable(old.id).eligible);
+  }
+  {
+    // A worker that restarted as well has lost what the replica held.
+    ReplicaSetController c3(5);
+    RF_CHECK(recover_into(bytes, c3));
+    WorkerRegistration restarted = worker;
+    restarted.boot_id = WorkerBootId::random(g_rng);
+    RF_CHECK(c3.register_worker(restarted, 0, 0).ok());
+    RF_CHECK(c3.find_replica(old.id)->lifecycle == ReplicaLifecycle::FAILED);
+  }
+}

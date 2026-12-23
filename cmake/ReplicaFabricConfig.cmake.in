@@ -1,5 +1,11 @@
 @PACKAGE_INIT@
 
+# The exported targets link CUDA::cudart when the CUDA path was built.
+if(@RF_CUDA_FOUND@)
+  include(CMakeFindDependencyMacro)
+  find_dependency(CUDAToolkit)
+endif()
+
 include("${CMAKE_CURRENT_LIST_DIR}/ReplicaFabricTargets.cmake")
 
 check_required_components(ReplicaFabric)

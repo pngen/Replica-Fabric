@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <map>
 
 namespace replicafabric {
@@ -30,23 +31,28 @@ PlacementDecision PlacementEngine::place(const ReplicaSetState& set,
                                          const std::vector<PlacedReplica>& existing) const {
   PlacementDecision d;
 
-  // Build a lookup of existing replicas by domain to evaluate anti-affinity.
+  // The kind of a failure-domain label: as declared by the policy, otherwise by
+  // its own prefix ("zone-1"); any other label is taken as a rack.
+  auto kind_of = [&](const std::string& label) -> std::string {
+    for (const auto& s : set.placement_policy.synthetic_domains) {
+      if (s.label == label) return s.kind;
+    }
+    const std::string prefix = label.substr(0, label.find('-'));
+    return (prefix == "zone" || prefix == "region" || prefix == "fd") ? prefix : "rack";
+  };
+
+  // Whether an existing replica already occupies the host's `domain`. NUMA nodes
+  // and devices are named per host ("cuda:0" exists on every host).
   auto occupied = [&](const PlacementHost& h, const std::string& domain) -> bool {
     for (const auto& e : existing) {
       if (domain == "host" && e.host == h.host && !e.host.empty()) return true;
-      if (domain == "numa" && e.numa == h.numa && !e.numa.empty()) return true;
-      if (domain == "device" && e.device_id == h.device.device_id && !e.device_id.empty()) return true;
-      if (domain == "rack") {
-        for (const auto& lbl : e.failure_domain_labels) {
-          for (const auto& hl : h.failure_domain_labels) {
-            if (lbl == hl) return true;
-          }
-        }
-      }
-      for (const auto& dom : h.failure_domain_labels) {
-        for (const auto& edm : e.failure_domain_labels) {
-          if (domain == edm && dom == edm) return true;
-        }
+      if (domain == "numa" && e.host == h.host && e.numa == h.numa && !e.numa.empty()) return true;
+      if (domain == "device" && e.host == h.host && e.device_id == h.device.device_id && !e.device_id.empty()) return true;
+      if (domain == "rack" && e.rack == h.rack && !e.rack.empty()) return true;
+      for (const auto& label : h.failure_domain_labels) {
+        if (std::find(e.failure_domain_labels.begin(), e.failure_domain_labels.end(), label) ==
+            e.failure_domain_labels.end()) continue;
+        if (domain == label || domain == kind_of(label)) return true;
       }
     }
     return false;
@@ -72,9 +78,17 @@ PlacementDecision PlacementEngine::place(const ReplicaSetState& set,
       hard_reject = "compute capability too low";
     } else if (host.inventory.free_memory_bytes < set.memory_requirement_bytes) {
       hard_reject = "insufficient free memory";
-    } else if (host.inventory.accelerator_count <
-               static_cast<int>(set.accelerator_requirement)) {
+    } else if (static_cast<std::int64_t>(host.inventory.accelerator_count) <
+               static_cast<std::int64_t>(set.accelerator_requirement)) {
       hard_reject = "insufficient accelerators";
+    } else if (set.placement_policy.require_diversity) {
+      // Required diversity is a hard constraint: no score makes up for it.
+      for (const auto& dom : set.placement_policy.anti_affinity_domains) {
+        if (occupied(host, dom)) {
+          hard_reject = "shares " + dom + " domain with an existing replica";
+          break;
+        }
+      }
     }
 
     if (!hard_reject.empty()) {

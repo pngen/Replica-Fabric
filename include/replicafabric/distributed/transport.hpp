@@ -14,6 +14,9 @@
 
 namespace replicafabric {
 
+// Largest frame payload write_frame sends and read_frame accepts.
+inline constexpr std::uint32_t kMaxFrameBytes = 16u * 1024u * 1024u;
+
 class TcpConnection {
 public:
   TcpConnection() = default;
@@ -26,8 +29,13 @@ public:
   // Client: connect to host:port. Returns false on failure.
   bool connect_to(const std::string& host, std::uint16_t port);
 
-  // Server: bind/listen on port (all interfaces). Returns false on failure.
-  bool listen_on(std::uint16_t port);
+  // Server: bind/listen on port, on all interfaces or only on the given IPv4
+  // address. The port is exclusive: a second listener fails. Returns false on
+  // failure.
+  bool listen_on(std::uint16_t port, const std::string& address = "");
+
+  // Wait up to ms milliseconds for data or an incoming connection.
+  bool readable(int ms) const;
 
   // Accept one incoming connection (blocking). Returns false on failure.
   bool accept_one(TcpConnection& out);
@@ -40,9 +48,14 @@ public:
   bool send_all(const std::uint8_t* data, std::size_t n);
   bool recv_exact(std::uint8_t* data, std::size_t n);
 
+  // End the connection for both sides; a send or receive blocked in another
+  // thread returns. The socket stays open until close().
+  void shutdown_both();
+
   void close();
   bool valid() const noexcept { return sock_ != invalid_socket(); }
   void set_timeout_ms(int ms);
+  void set_send_timeout_ms(int ms);
 
 private:
   static std::uintptr_t invalid_socket();

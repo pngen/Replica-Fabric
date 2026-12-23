@@ -162,4 +162,49 @@ RF_TEST_CASE(adversarial_truncated_message_header_rejected) {
   }
 }
 
+// Required diversity is a hard constraint across every recognized domain kind;
+// devices and NUMA nodes of different hosts are different domains.
+RF_TEST_CASE(placement_enforces_required_diversity) {
+  const PlacementEngine engine(1);
+  auto host = [](const std::string& name, const std::string& label) {
+    PlacementHost h;
+    h.worker_id = rnd<WorkerId>(); h.boot_id = rnd<WorkerBootId>(); h.node_id = rnd<NodeId>();
+    h.host = name; h.numa = "numa-0";
+    h.device = DeviceCapability{AcceleratorKind::CUDA, "cuda:0", {12,0}, 32ULL*1024*1024*1024};
+    h.inventory.total_memory_bytes = 64ULL*1024*1024*1024; h.inventory.free_memory_bytes = 64ULL*1024*1024*1024;
+    h.inventory.accelerator_count = 1;
+    h.inventory.backends.push_back(BackendCapability{BackendKind::TRITON, "triton-3", {12,0}, NumericMode::FP16});
+    h.failure_domain_labels = {label};
+    return h;
+  };
+  ReplicaSetState set = set_for(2);
+  auto placed_with = [&](const std::string& domain, const PlacementHost& candidate, const PlacedReplica& existing) {
+    set.placement_policy.anti_affinity_domains = {domain};
+    return engine.place(set, {candidate}, {existing}).placed;
+  };
+  const PlacedReplica on_a{rnd<ReplicaId>(), "a", "numa-0", "cuda:0", {"zone-1"}, "r1"};
+  RF_CHECK(!placed_with("host", host("a", "zone-2"), on_a));
+  RF_CHECK(placed_with("host", host("b", "zone-1"), on_a));
+  RF_CHECK(!placed_with("device", host("a", "zone-2"), on_a));
+  RF_CHECK(placed_with("device", host("b", "zone-2"), on_a));
+  RF_CHECK(placed_with("numa", host("b", "zone-2"), on_a));
+  RF_CHECK(!placed_with("zone", host("b", "zone-1"), on_a));
+  RF_CHECK(placed_with("zone", host("b", "zone-2"), on_a));
+  RF_CHECK(placed_with("rack", host("b", "zone-1"), on_a));
+  PlacementHost same_rack = host("b", "zone-2");
+  same_rack.rack = "r1";
+  RF_CHECK(!placed_with("rack", same_rack, on_a));
+  // A declared kind decides over the label's spelling.
+  set.placement_policy.synthetic_domains = {{"north", "region"}};
+  const PlacedReplica north{rnd<ReplicaId>(), "a", "numa-0", "cuda:0", {"north"}, ""};
+  RF_CHECK(!placed_with("region", host("b", "north"), north));
+  RF_CHECK(placed_with("rack", host("b", "north"), north));
+  // Without required diversity the shared domain only lowers the score.
+  set.placement_policy.require_diversity = false;
+  RF_CHECK(placed_with("host", host("a", "zone-2"), on_a));
+  // A requirement beyond the range of int is not satisfied by any host.
+  set.accelerator_requirement = 0xFFFFFFFFu;
+  RF_CHECK(!placed_with("host", host("b", "zone-2"), on_a));
+}
+
 RF_TEST_MAIN()

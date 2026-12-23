@@ -494,6 +494,7 @@ void install_recovered_state(const RecoveredState& state, ReplicaSetController& 
   for (const auto& p : state.promotions) ctrl.promotions_mut().push_back(p);
   for (const auto& d : state.drains) ctrl.drains_mut().push_back(d);
   for (const auto& f : state.failovers) ctrl.failovers_mut().push_back(f);
+  ctrl.renew_authority();
 }
 
 bool recover_into(const std::vector<std::uint8_t>& bytes, ReplicaSetController& ctrl, std::string* error) {

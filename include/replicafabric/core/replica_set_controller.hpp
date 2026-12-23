@@ -26,6 +26,7 @@
 #include <map>
 #include <mutex>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -142,6 +143,10 @@ public:
 
   // --- workers ------------------------------------------------------------
   // Register a worker (or re-register with a fresh boot id after restart).
+  // Null identities are invalid. A boot id that a newer one has replaced is
+  // stale and rejected. A restart fails every live replica of the old boot;
+  // after a recovery, the worker incarnation the snapshot recorded takes its
+  // replicas back in STARTING, under the current epoch and without authority.
   OpResult register_worker(const WorkerRegistration& wr, MonotonicNs mono, WallNs wall);
   OpResult unregister_worker(WorkerId worker_id);
   const WorkerRegistration* find_worker(WorkerId worker_id) const;
@@ -177,6 +182,13 @@ public:
   OpResult trigger_failover(ReplicaSetId set_id, ReplicaId failed_replica, const std::string& reason,
                             MonotonicNs mono, WallNs wall);
 
+  // Active work. begin_request admits one request through the serving gate and
+  // counts it; finish_request ends it for the same replica incarnation. Work
+  // still counted when its replica is lost is recorded as AMBIGUOUS by the
+  // failover, and a drain completes only when none is left.
+  OpResult begin_request(ReplicaId replica_id);
+  OpResult finish_request(ReplicaId replica_id, ReplicaGeneration generation);
+
   // --- queries -------------------------------------------------------------
   const ReplicaState* find_replica(ReplicaId replica_id) const;
   std::vector<ReplicaId> list_replicas(ReplicaSetId set_id) const;
@@ -185,7 +197,10 @@ public:
   const std::vector<PromotionRecord>& promotions() const { return promotions_; }
   const std::vector<DrainRecord>& drains() const { return drains_; }
   const std::vector<FailoverRecord>& failovers() const { return failovers_; }
-  CoordinatorEpoch epoch() const { return epoch_; }
+  CoordinatorEpoch epoch() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return epoch_;
+  }
   bool empty() const;
 
   // --- generation/identity helpers (used by persistence & tests) -----------
@@ -208,9 +223,16 @@ public:
 
   // Resolve the current worker boot for a replica's worker (for gate context).
   WorkerBootId current_boot_for(const ReplicaId& replica_id) const;
-  void set_epoch(CoordinatorEpoch epoch) { epoch_ = epoch; }
+  void set_epoch(CoordinatorEpoch epoch) {
+    std::lock_guard<std::mutex> lk(mu_);
+    epoch_ = epoch;
+  }
+  // Start a new coordinator incarnation after recovered state is installed: a
+  // fresh random epoch, and identities that do not repeat those of the past.
+  void renew_authority();
 
 private:
+  ServingAuthorityDecision servable_locked(ReplicaId replica_id) const;
   ReplicaGeneration fresh_generation();
   ReplicaSetGeneration fresh_set_generation();
   PlacementId fresh_placement();
@@ -219,6 +241,7 @@ private:
   std::map<ReplicaSetId, ReplicaSetState> sets_;
   std::map<ReplicaId, ReplicaState> replicas_;
   std::map<WorkerId, WorkerRegistration> workers_;
+  std::map<WorkerId, std::set<WorkerBootId>> retired_boots_;  // replaced by a newer boot
   std::vector<PromotionRecord> promotions_;
   std::vector<DrainRecord> drains_;
   std::vector<FailoverRecord> failovers_;

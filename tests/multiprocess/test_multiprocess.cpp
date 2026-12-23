@@ -35,7 +35,7 @@ template <typename T> T rnd() { return T::random(g_rng); }
 
 std::uint16_t free_port() {
   SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_addr.s_addr = htonl(INADDR_ANY); addr.sin_port = 0;
+  sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); addr.sin_port = 0;
   ::bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
   int len = sizeof(addr);
   ::getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len);
@@ -46,17 +46,28 @@ std::uint16_t free_port() {
 
 struct Proc {
   HANDLE h = INVALID_HANDLE_VALUE;
-  bool spawn(const std::string& exe, const std::string& args) {
+  DWORD pid = 0;
+  bool spawn(const std::string& exe, const std::string& args, DWORD flags = 0) {
     std::string cmd = "\"" + exe + "\" " + args;
     std::vector<char> buf(cmd.begin(), cmd.end());
     buf.push_back('\0');
     STARTUPINFOA si{}; si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    BOOL ok = ::CreateProcessA(exe.c_str(), buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
+    BOOL ok = ::CreateProcessA(exe.c_str(), buf.data(), nullptr, nullptr, FALSE, flags, nullptr, nullptr, &si, &pi);
     if (!ok) return false;
     h = pi.hProcess;
+    pid = pi.dwProcessId;
     ::CloseHandle(pi.hThread);
     return true;
+  }
+  // The exit code, once the process has ended.
+  DWORD wait() {
+    DWORD code = 0;
+    ::WaitForSingleObject(h, INFINITE);
+    ::GetExitCodeProcess(h, &code);
+    ::CloseHandle(h);
+    h = INVALID_HANDLE_VALUE;
+    return code;
   }
   void kill() { if (h != INVALID_HANDLE_VALUE) { ::TerminateProcess(h, 1); ::CloseHandle(h); h = INVALID_HANDLE_VALUE; } }
 };
@@ -117,8 +128,17 @@ int main(int argc, char** argv) {
   const std::string portstr = std::to_string(port);
 
   Proc coord; Proc wa; Proc wb;
-  check(coord.spawn(coord_exe, "--port " + portstr), "spawn coordinator");
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  check(coord.spawn(coord_exe, "--host 127.0.0.1 --port " + portstr, CREATE_NEW_PROCESS_GROUP), "spawn coordinator");
+  // Workers connect once, so the coordinator must be listening before they start.
+  auto wait_listening = [](std::uint16_t p) {
+    for (int i = 0; i < 500; ++i) {
+      TcpConnection probe;
+      if (probe.connect_to("127.0.0.1", p)) return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return false;
+  };
+  check(wait_listening(port), "coordinator is listening");
 
   // Fixed well-known ids.
   ReplicaSetId setid = rnd<ReplicaSetId>();
@@ -133,7 +153,6 @@ int main(int argc, char** argv) {
 
   check(wa.spawn(worker_exe, " --port " + portstr + " --worker " + wa_id.str() + " --boot " + wa_boot.str() + " --node " + wa_node.str()), "spawn worker A");
   check(wb.spawn(worker_exe, " --port " + portstr + " --worker " + wb_id.str() + " --boot " + wb_boot.str() + " --node " + wb_node.str()), "spawn worker B");
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
 
   TcpConnection control;
   check(control.connect_to("127.0.0.1", port), "control connects to coordinator");
@@ -148,8 +167,15 @@ int main(int argc, char** argv) {
   auto provision = [&](const ReplicaId& rid, const std::string& wstr) {
     Message pm; pm.kind = MessageKind::PROVISION; pm.epoch = CoordinatorEpoch(); pm.set = setid; pm.replica = rid; pm.seq = 1;
     pm.payload = "worker=" + wstr + "\nmodel=" + model.str() + "\nagen=" + agen.str() + "\nccmaj=c\ncapacity=0x1000000\npolicyfp=fp-1";
-    send_msg(control, pm); Message pa;
-    return recv_msg(control, pa) && pa.kind == MessageKind::PROVISION_ACK && pa.payload.rfind("ok",0)==0;
+    // The worker process may still be starting.
+    for (int i = 0; i < 500; ++i) {
+      send_msg(control, pm); Message pa;
+      if (!recv_msg(control, pa) || pa.kind != MessageKind::PROVISION_ACK) return false;
+      if (pa.payload.rfind("ok",0)==0) return true;
+      if (pa.payload.find("unknown worker") == std::string::npos) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return false;
   };
   check(provision(ra, wa_id.str()), "provision replica A");
   check(provision(rb, wb_id.str()), "provision replica B");
@@ -179,9 +205,17 @@ int main(int argc, char** argv) {
   // Execute real work on the serving primary A.
   Message ex; ex.kind = MessageKind::EXECUTE; ex.epoch = CoordinatorEpoch(); ex.replica = ra; ex.attempt = rnd<AttemptId>(); ex.payload = "req=reqA";
   send_msg(control, ex); Message exa; check(recv_msg(control, exa) && exa.payload.rfind("ok",0)==0, "submit work to A");
-  std::this_thread::sleep_for(std::chrono::milliseconds(120));
-  { Message q; q.kind = MessageKind::QUERY; q.epoch = CoordinatorEpoch(); q.replica = ra; q.payload = "q=result";
-    send_msg(control, q); Message qa; check(recv_msg(control, qa) && qa.payload.find("outcome=1") != std::string::npos, "work on A completed successfully"); }
+  auto wait_result = [&](const ReplicaId& rid, const std::string& want) {
+    for (int i = 0; i < 500; ++i) {
+      Message q; q.kind = MessageKind::QUERY; q.epoch = CoordinatorEpoch(); q.replica = rid; q.payload = "q=result";
+      send_msg(control, q); Message qa;
+      if (!recv_msg(control, qa)) return false;
+      if (qa.payload.find(want) != std::string::npos) return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return false;
+  };
+  check(wait_result(ra, "outcome=1"), "work on A completed successfully");
 
   // Work is forwarded only to a replica that holds serving authority. The
   // standby's worker is connected, but B may not serve.
@@ -260,6 +294,88 @@ int main(int argc, char** argv) {
       Message hb; hb.kind = MessageKind::HEALTH; hb.worker = wc_id; hb.boot = wc_boot2; hb.replica = rc; hb.set = set2; hb.payload = "state=zz";
       Message ping; ping.kind = MessageKind::PING; Message pong;
       check(second.send(hb) && second.send(ping) && second.recv(pong) && pong.kind == MessageKind::PONG, "malformed worker report is discarded");
+
+      // Reports act only when every authority field is current. The ping that
+      // follows each batch is answered after the batch has been handled.
+      auto state_of = [&](const ReplicaId& rid) {
+        Message q; q.kind = MessageKind::QUERY; q.epoch = CoordinatorEpoch(); q.replica = rid; q.payload = "q=state";
+        send_msg(control, q); Message qa;
+        return recv_msg(control, qa) ? qa.payload : std::string();
+      };
+      auto settled = [&](RawConn& c) { Message pg; pg.kind = MessageKind::PING; Message po; return c.send(pg) && c.recv(po) && po.kind == MessageKind::PONG; };
+      auto report = [&](RawConn& c, const Message& base, MessageKind kind, const std::string& body) {
+        Message r = base; r.kind = kind; r.payload = echo_generations(base.payload) + body; return c.send(r);
+      };
+      auto report_ready = [&](RawConn& c, const Message& base) {
+        return report(c, base, MessageKind::WARM_DONE, "steps=4") && report(c, base, MessageKind::HEALTH, "state=2") &&
+               report(c, base, MessageKind::READINESS, "mask=0x7ff") && settled(c);
+      };
+      Message current = warm; current.worker = wc_id; current.boot = wc_boot2;
+      auto with_generation = [&](const char* key, const std::string& value) {
+        Message s = current; s.payload.clear();
+        for (const char* k : {"sgen", "rgen", "agen", "hgen"}) set_payload(s.payload, k, std::string(k) == key ? value : get_payload(current.payload, k));
+        return s;
+      };
+      Message stale = current; stale.epoch = rnd<CoordinatorEpoch>();
+      check(report_ready(second, stale) && state_of(rc).find("lifecycle=STARTING") != std::string::npos, "reports under another epoch are ignored");
+      stale = current; stale.boot = wc_boot1;
+      check(report_ready(second, stale) && state_of(rc).find("lifecycle=STARTING") != std::string::npos, "reports under the replaced boot are ignored");
+      check(report_ready(second, with_generation("sgen", rnd<ReplicaSetGeneration>().str())) && state_of(rc).find("lifecycle=STARTING") != std::string::npos, "reports for another set generation are ignored");
+      check(report_ready(second, with_generation("rgen", rnd<ReplicaGeneration>().str())) && state_of(rc).find("lifecycle=STARTING") != std::string::npos, "reports for another replica generation are ignored");
+      check(report_ready(second, with_generation("agen", rnd<ArtifactGeneration>().str())) && state_of(rc).find("lifecycle=STARTING") != std::string::npos, "reports for another artifact generation are ignored");
+      check(report_ready(second, with_generation("hgen", rnd<HealthGeneration>().str())) && state_of(rc).find("lifecycle=STARTING") != std::string::npos, "reports for another health generation are ignored");
+      stale = current; stale.worker = wb_id; stale.boot = wb_boot; stale.replica = rb;
+      stale.payload = "state=5";
+      check(second.send(stale) && settled(second) && state_of(rb).find("serving=1") != std::string::npos, "worker C cannot report for worker B's replica");
+      check(report_ready(second, current) && state_of(rc).find("lifecycle=READY") != std::string::npos, "current reports make the replica ready");
+
+      // A promotion starts a new health generation and tells the worker.
+      check(promote(rc, "5"), "promote replica C to PRIMARY");
+      Message request;
+      check(second.recv(request) && request.kind == MessageKind::HEALTH && request.replica == rc &&
+            get_payload(request.payload, "hgen") != get_payload(current.payload, "hgen"), "worker C is asked for health under the new generation");
+      check(report(second, current, MessageKind::HEALTH, "state=5") && settled(second) && state_of(rc).find("serving=1") != std::string::npos, "health from before the promotion is ignored");
+      request.worker = wc_id; request.boot = wc_boot2;
+
+      // Work is completed by its own attempt only; a drain waits for it.
+      Message work; work.kind = MessageKind::EXECUTE; work.epoch = CoordinatorEpoch(); work.replica = rc; work.attempt = rnd<AttemptId>(); work.payload = "req=reqC";
+      Message reply; Message got;
+      check(send_msg(control, work) && recv_msg(control, reply) && reply.payload.rfind("ok",0)==0 && second.recv(got) && got.kind == MessageKind::EXECUTE && got.attempt == work.attempt, "work reaches worker C");
+      check(send_msg(control, work) && recv_msg(control, reply) && reply.payload.rfind("err",0)==0, "an active attempt is not started twice");
+      Message drain; drain.kind = MessageKind::DRAIN; drain.epoch = CoordinatorEpoch(); drain.replica = rc;
+      check(send_msg(control, drain) && recv_msg(control, reply) && reply.payload.rfind("ok",0)==0 && state_of(rc).find("lifecycle=DRAINING") != std::string::npos, "drain waits for the active work");
+      Message result = got; result.kind = MessageKind::EXECUTE_RESULT; result.worker = wc_id; result.boot = wc_boot2; result.payload = "req=reqC\noutcome=1\nresult=7";
+      Message foreign = result; foreign.attempt = rnd<AttemptId>();
+      check(second.send(foreign) && settled(second) && state_of(rc).find("lifecycle=DRAINING") != std::string::npos, "a result for an unknown attempt is ignored");
+      check(second.send(result) && settled(second) && state_of(rc).find("lifecycle=RETIRED") != std::string::npos, "the last result completes the drain");
+      check(wait_result(rc, "result=7"), "the result of worker C is recorded");
+
+      // A worker that stops reading holds up nobody else, and work it took with
+      // it is reported as ambiguous.
+      const WorkerId wd_id = rnd<WorkerId>(); const WorkerBootId wd_boot = rnd<WorkerBootId>(); const ReplicaId rd = rnd<ReplicaId>();
+      Message rg; rg.kind = MessageKind::REGISTER; rg.worker = wd_id; rg.boot = wd_boot; rg.payload = "node_hex=" + rnd<NodeId>().str();
+      RawConn dead; Message a3;
+      check(dead.open(port) && dead.send(rg) && dead.recv(a3) && a3.payload.rfind("ok",0)==0, "worker D registers");
+      pm.replica = rd; pm.payload = "worker=" + wd_id.str() + "\nccmaj=c\ncapacity=0x1000000";
+      Message dwarm;
+      check(send_msg(control, pm) && recv_msg(control, pa) && pa.payload.rfind("ok",0)==0 && dead.recv(dwarm) && dwarm.kind == MessageKind::WARM, "the drained replica's place is free for replica D");
+      dwarm.worker = wd_id; dwarm.boot = wd_boot;
+      check(report_ready(dead, dwarm) && promote(rd, "5"), "replica D serves");
+      std::thread flood([&] {
+        TcpConnection other;
+        if (!other.connect_to("127.0.0.1", port)) return;
+        for (int i = 0; i < 64; ++i) {
+          Message big; big.kind = MessageKind::EXECUTE; big.replica = rd; big.attempt = AttemptId(0xD, static_cast<std::uint64_t>(i) + 1); big.payload = "req=reqD\nfill=" + std::string(8u * 1024u * 1024u, 'x');
+          Message ba;
+          if (!send_msg(other, big) || !recv_msg(other, ba) || ba.payload.rfind("ok",0) != 0) return;
+        }
+      });
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      Message xb; xb.kind = MessageKind::EXECUTE; xb.epoch = CoordinatorEpoch(); xb.replica = rb; xb.attempt = rnd<AttemptId>(); xb.payload = "req=reqB2";
+      check(send_msg(control, xb) && recv_msg(control, reply) && reply.payload.rfind("ok",0)==0 && wait_result(rb, "req=reqB2"), "B works while worker D does not read");
+      dead.close();
+      flood.join();
+      check(wait_result(rd, "outcome=3"), "work lost with worker D is ambiguous");
     }
     second.close();
   }
@@ -277,6 +393,36 @@ int main(int argc, char** argv) {
     send_msg(control, bad3); Message bc;
     check(recv_msg(control, bc) && bc.kind == MessageKind::MSG_ERROR && bc.payload.rfind("err",0)==0, "provision with an unparsable number is refused");
     check(wait_state(rb, "serving=1", 1), "coordinator still answers and B still serves");
+  }
+
+  // The port belongs to one coordinator.
+  {
+    Proc other;
+    check(other.spawn(coord_exe, "--host 127.0.0.1 --port " + portstr), "spawn a second coordinator on the same port");
+    check(other.wait() == 3, "the second coordinator is refused the port");
+    Proc bad;
+    check(bad.spawn(coord_exe, "--port 70000") && bad.wait() == 2, "a port outside the range is refused");
+  }
+
+  // A stop request ends the coordinator while clients are connected and idle.
+  check(::GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, coord.pid) != 0 && coord.wait() == 0, "coordinator stops on request with clients connected");
+
+  // Each start is a new epoch, and a worker started without a boot identity
+  // mints one.
+  {
+    const std::uint16_t port2 = free_port();
+    Proc next; Proc fresh;
+    check(next.spawn(coord_exe, "--host 127.0.0.1 --port " + std::to_string(port2), CREATE_NEW_PROCESS_GROUP) && wait_listening(port2), "restart the coordinator");
+    control.close();
+    check(control.connect_to("127.0.0.1", port2), "control connects again");
+    m.seq = 3;
+    Message again;
+    check(send_msg(control, m) && recv_msg(control, again) && again.kind == MessageKind::CREATE_SET_ACK && !again.epoch.is_null() && again.epoch != ack.epoch, "the restarted coordinator has a new epoch");
+    const WorkerId we_id = rnd<WorkerId>(); const ReplicaId re = rnd<ReplicaId>();
+    check(fresh.spawn(worker_exe, " --port " + std::to_string(port2) + " --worker " + we_id.str()) && provision(re, we_id.str()), "a worker without a boot identity registers");
+    check(wait_state(re, "lifecycle=READY", 500) && !wait_state(re, "boot=" + WorkerBootId().str(), 1), "its boot identity is not null");
+    check(::GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, next.pid) != 0 && next.wait() == 0, "the restarted coordinator stops on request");
+    fresh.kill();
   }
 
   tcp_shutdown();

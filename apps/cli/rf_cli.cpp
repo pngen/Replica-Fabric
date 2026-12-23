@@ -11,9 +11,12 @@
 #include <replicafabric/placement/placement.hpp>
 
 #include <cstdio>
+#include <exception>
+#include <filesystem>
 #include <iostream>
 #include <map>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -22,7 +25,13 @@ using namespace replicafabric;
 static bool g_json = false;
 static std::string g_state_in;
 static std::string g_state_out;
-static std::mt19937_64 g_rng(0x5A17ULL);
+// Identities minted by different invocations must differ.
+static std::mt19937_64 seeded_rng() {
+  std::random_device rd;
+  std::seed_seq seed{rd(), rd(), rd(), rd(), rd(), rd(), rd(), rd()};
+  return std::mt19937_64(seed);
+}
+static std::mt19937_64 g_rng = seeded_rng();
 
 static std::string jesc(const std::string& s) {
   std::string o; o.reserve(s.size()+2);
@@ -30,8 +39,18 @@ static std::string jesc(const std::string& s) {
   return o;
 }
 
+// JSON members are separated, not terminated, by a comma.
+static bool g_first = true;
+static void member(const std::string& k) {
+  if (!g_first) std::cout << ",\n";
+  g_first = false;
+  std::cout << "\"" << k << "\":";
+}
+static void open_object() { std::cout << "{\n"; g_first = true; }
+static void close_object() { std::cout << "}"; g_first = false; }
+
 static void out(const std::string& k, const std::string& v) {
-  if (g_json) std::cout << "\"" << k << "\":\"" << jesc(v) << "\",\n";
+  if (g_json) { member(k); std::cout << "\"" << jesc(v) << "\""; }
   else std::cout << k << ": " << v << "\n";
 }
 
@@ -40,15 +59,17 @@ template <typename IdT> static IdT pid(const std::string& s) { return IdT::from_
 // After loading a snapshot (which is a crash-recovery that clears serving
 // authority, boot identities, and the epoch), re-establish the live-session
 // authority context: re-link every replica to its worker's current boot id,
-// restore a consistent coordinator epoch, and re-arm DECLARED replicas to
-// STARTING so they can be re-warmed. serving_eligible stays false, so no
-// serving authority is ever resurrected.
+// restore a consistent coordinator epoch, and take SERVING replicas back to
+// READY so they can be re-warmed. serving_eligible stays false, so no serving
+// authority is ever resurrected.
 static void relink_authority(ReplicaSetController& ctrl) {
   CoordinatorEpoch ep;
   bool have_ep = false;
   for (auto& [id, r] : ctrl.replicas()) {
     (void)id;
     if (!have_ep) { ep = r.coordinator_epoch; have_ep = true; }
+    r.coordinator_epoch = ep;
+    if (r.lifecycle == ReplicaLifecycle::SERVING) r.lifecycle = ReplicaLifecycle::READY;
     auto wit = ctrl.workers().find(r.worker_id);
     if (wit == ctrl.workers().end()) continue;
     r.boot_id = wit->second.boot_id;
@@ -56,27 +77,72 @@ static void relink_authority(ReplicaSetController& ctrl) {
   if (have_ep) ctrl.set_epoch(ep);
 }
 
+static bool read_file(const std::string& path, std::vector<std::uint8_t>& bytes) {
+  FILE* f = std::fopen(path.c_str(), "rb");
+  if (!f) return false;
+  std::uint8_t block[65536];
+  std::size_t n = 0;
+  while ((n = std::fread(block, 1, sizeof(block), f)) > 0) bytes.insert(bytes.end(), block, block + n);
+  const bool ok = std::ferror(f) == 0;
+  std::fclose(f);
+  return ok;
+}
+
+// The file is replaced only by a completely written one.
+static bool write_file(const std::string& path, const std::vector<std::uint8_t>& bytes) {
+  const std::string tmp = path + ".tmp";
+  FILE* f = std::fopen(tmp.c_str(), "wb");
+  if (!f) return false;
+  bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+  ok = (std::fclose(f) == 0) && ok;
+  std::error_code ec;
+  if (ok) std::filesystem::rename(tmp, path, ec);
+  if (!ok || ec) {
+    std::error_code ignored;
+    std::filesystem::remove(tmp, ignored);
+    return false;
+  }
+  return true;
+}
+
 static bool load_state(ReplicaSetController& ctrl) {
   if (g_state_in.empty()) return true;
-  FILE* f = std::fopen(g_state_in.c_str(), "rb");
-  if (!f) { std::cerr << "cannot open state file: " << g_state_in << "\n"; return false; }
-  std::fseek(f, 0, SEEK_END); long n = std::ftell(f); std::fseek(f, 0, SEEK_SET);
-  std::vector<std::uint8_t> bytes(static_cast<std::size_t>(n));
-  if (n > 0) std::fread(bytes.data(), 1, bytes.size(), f);
-  std::fclose(f);
+  std::vector<std::uint8_t> bytes;
+  if (!read_file(g_state_in, bytes)) { std::cerr << "cannot read state file: " << g_state_in << "\n"; return false; }
   std::string err;
   if (!recover_into(bytes, ctrl, &err)) { std::cerr << "state load failed: " << err << "\n"; return false; }
   relink_authority(ctrl);
   return true;
 }
 
-static void save_state(ReplicaSetController& ctrl) {
-  if (g_state_out.empty()) return;
-  auto bytes = make_snapshot(ctrl);
-  FILE* f = std::fopen(g_state_out.c_str(), "wb");
-  if (!f) { std::cerr << "cannot open state file for write: " << g_state_out << "\n"; return; }
-  std::fwrite(bytes.data(), 1, bytes.size(), f);
-  std::fclose(f);
+static bool save_state(ReplicaSetController& ctrl) {
+  if (g_state_out.empty() || write_file(g_state_out, make_snapshot(ctrl))) return true;
+  std::cerr << "cannot write state file: " << g_state_out << "\n";
+  return false;
+}
+
+// Success is reported only once the new state is on disk. A rejected operation
+// is saved too: a failover without a replacement still retires authority.
+static int finish(ReplicaSetController& ctrl, const OpResult& r) {
+  if (!save_state(ctrl)) return 1;
+  std::cout << (r.ok() ? "ok" : r.message) << "\n";
+  return r.ok() ? 0 : 1;
+}
+
+static void need(const std::vector<std::string>& args, std::size_t count, const char* usage) {
+  if (args.size() <= count) throw std::invalid_argument(std::string("usage: ") + usage);
+}
+
+static int replica_count(const std::string& s) {
+  const int n = std::stoi(s);
+  if (n < 1) throw std::invalid_argument("the replica count must be at least 1");
+  return n;
+}
+
+// Sets added to loaded state join its epoch; a new epoch would revoke every
+// replica of the sets that are already there.
+static CoordinatorEpoch epoch_for_new_set(const ReplicaSetController& ctrl) {
+  return ctrl.list_sets().empty() ? CoordinatorEpoch::random(g_rng) : ctrl.epoch();
 }
 
 static ReplicaSetState mk_set(ReplicaSetId id, ModelId model, ArtifactId art, ArtifactGeneration ag, ReplicaSetGeneration sg, PolicyGeneration pg, int max) {
@@ -151,7 +217,7 @@ static bool ensure_ready(ReplicaSetController& ctrl, const ReplicaId& rid, const
   return fin != nullptr && fin->readiness == ReadinessState::READY && fin->health == HealthState::HEALTHY;
 }
 
-int main(int argc, char** argv) {
+static int run(int argc, char** argv) {
   std::vector<std::string> args;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -169,46 +235,44 @@ int main(int argc, char** argv) {
     return 0;
   }
   const std::string cmd = args[0];
-  ReplicaSetController ctrl(0x11ULL);
+  ReplicaSetController ctrl(g_rng());
   if (!load_state(ctrl)) return 1;
 
   if (cmd == "version") { if (g_json) std::cout << "{\"version\":\"1.0.0\"}\n"; else std::cout << "Replica Fabric 1.0.0\n"; return 0; }
 
   if (cmd == "create-set") {
+    need(args, 6, "create-set <set> <model> <artifact> <artifact-generation> <set-generation> <policy-generation> [max]");
     ReplicaSetId id = pid<ReplicaSetId>(args[1]);
     ModelId model = pid<ModelId>(args[2]);
     ArtifactId art = pid<ArtifactId>(args[3]);
     ArtifactGeneration ag = pid<ArtifactGeneration>(args[4]);
     ReplicaSetGeneration sg = pid<ReplicaSetGeneration>(args[5]);
     PolicyGeneration pg = pid<PolicyGeneration>(args[6]);
-    int max = args.size() > 7 ? std::stoi(args[7]) : 2;
-    auto r = ctrl.create_replica_set(mk_set(id, model, art, ag, sg, pg, max), CoordinatorEpoch::random(g_rng));
-    std::cout << (r.ok() ? "ok\n" : (r.message + "\n"));
-    save_state(ctrl);
-    return r.ok() ? 0 : 1;
+    int max = args.size() > 7 ? replica_count(args[7]) : 2;
+    auto r = ctrl.create_replica_set(mk_set(id, model, art, ag, sg, pg, max), epoch_for_new_set(ctrl));
+    return finish(ctrl, r);
   }
 
   // setup: create a fresh 2-replica set and leave both replicas COLD (STARTING).
   if (cmd == "setup") {
-    int max = args.size() > 1 ? std::stoi(args[1]) : 2;
+    int max = args.size() > 1 ? replica_count(args[1]) : 2;
     ReplicaSetId set = ReplicaSetId::random(g_rng);
     ModelId model = ModelId::random(g_rng);
     ArtifactId art = ArtifactId::random(g_rng);
     ArtifactGeneration ag = ArtifactGeneration::random(g_rng);
-    auto r = ctrl.create_replica_set(mk_set(set, model, art, ag, ReplicaSetGeneration::random(g_rng), PolicyGeneration::random(g_rng), max), CoordinatorEpoch::random(g_rng));
+    auto r = ctrl.create_replica_set(mk_set(set, model, art, ag, ReplicaSetGeneration::random(g_rng), PolicyGeneration::random(g_rng), max), epoch_for_new_set(ctrl));
     if (!r.ok()) { std::cout << "setup failed: " << r.message << "\n"; return 1; }
-    if (g_json) std::cout << "{\n";
+    if (g_json) open_object();
     out("set", set.str());
     for (int i = 0; i < max && i < 2; ++i) {
       ReplicaId rid = ReplicaId::random(g_rng);
       WorkerId w; WorkerBootId b; NodeId n;
       setup_replica(ctrl, set, rid, &w, &b, &n);
-      if (g_json) { std::cout << "\"replica" << i << "\":{"; out("id", rid.str()); out("worker", w.str()); out("boot", b.str()); std::cout << "\"node\":\"" << n.str() << "\"},\n"; }
+      if (g_json) { member("replica" + std::to_string(i)); open_object(); out("id", rid.str()); out("worker", w.str()); out("boot", b.str()); out("node", n.str()); close_object(); }
       else { std::cout << "replica" << i << ": " << rid.str() << " (worker " << w.str() << " boot " << b.str() << ")\n"; }
     }
-    if (g_json) std::cout << "}\n";
-    save_state(ctrl);
-    return 0;
+    if (g_json) { close_object(); std::cout << "\n"; }
+    return save_state(ctrl) ? 0 : 1;
   }
 
   if (cmd == "list-sets") {
@@ -220,6 +284,7 @@ int main(int argc, char** argv) {
   }
 
   if (cmd == "list-replicas") {
+    need(args, 1, "list-replicas <set>");
     ReplicaSetId setid = pid<ReplicaSetId>(args[1]);
     auto reps = ctrl.list_replicas(setid);
     if (g_json) std::cout << "{\"replicas\":[";
@@ -229,21 +294,23 @@ int main(int argc, char** argv) {
   }
 
   if (cmd == "inspect") {
+    need(args, 1, "inspect <replica>");
     ReplicaId id = pid<ReplicaId>(args[1]);
     const ReplicaState* r = ctrl.find_replica(id);
     if (r == nullptr) { std::cout << "unknown replica\n"; return 1; }
-    if (g_json) std::cout << "{\n";
+    if (g_json) open_object();
     out("id", r->id.str()); out("set", r->set_id.str()); out("lifecycle", std::string(to_string(r->lifecycle)));
     out("health", std::string(to_string(r->health))); out("readiness", std::string(to_string(r->readiness)));
     out("warmth", std::string(to_string(r->warmth))); out("promotion", std::string(to_string(r->promotion)));
     out("role", std::string(to_string(r->role))); out("serving", r->serving_eligible ? "1" : "0");
     out("boot", r->boot_id.str()); out("worker", r->worker_id.str());
-    if (g_json) std::cout << "}\n";
+    if (g_json) { close_object(); std::cout << "\n"; }
     return 0;
   }
 
   // warm: apply warming + health + readiness so the replica becomes READY.
   if (cmd == "warm") {
+    need(args, 3, "warm <replica> <worker> <boot>");
     ReplicaId rid = pid<ReplicaId>(args[1]);
     WorkerId w = pid<WorkerId>(args[2]);
     WorkerBootId b = pid<WorkerBootId>(args[3]);
@@ -265,36 +332,33 @@ int main(int argc, char** argv) {
     std::cout << "warm=" << (wr.ok() ? "ok" : wr.message) << " health=" << (hr.ok() ? "ok" : hr.message)
               << " readiness=" << (qr.ok() ? "ok" : qr.message)
               << " -> lifecycle=" << (final ? std::string(to_string(final->lifecycle)) : "?") << "\n";
-    save_state(ctrl);
-    return 0;
+    return save_state(ctrl) && wr.ok() && hr.ok() && qr.ok() ? 0 : 1;
   }
 
   // promote <replica> <worker> <boot> <target>
   if (cmd == "promote") {
+    need(args, 4, "promote <replica> <worker> <boot> <target>");
     ReplicaId rid = pid<ReplicaId>(args[1]);
     WorkerId w = pid<WorkerId>(args[2]);
     WorkerBootId b = pid<WorkerBootId>(args[3]);
-    PromotionState target; from_int(target, std::stoi(args[4]));
+    PromotionState target;
+    if (!from_int(target, std::stoi(args[4]))) throw std::invalid_argument("unknown promotion target " + args[4]);
     if (!ensure_ready(ctrl, rid, w, b)) { std::cout << "cannot make replica ready for promotion\n"; return 1; }
-    auto r = ctrl.promote_replica(rid, target, w, b, 0, 0);
-    std::cout << (r.ok() ? "ok" : r.message) << "\n";
-    save_state(ctrl);
-    return r.ok() ? 0 : 1;
+    return finish(ctrl, ctrl.promote_replica(rid, target, w, b, 0, 0));
   }
 
   // drain <replica> <worker> <boot>
   if (cmd == "drain") {
+    need(args, 3, "drain <replica> <worker> <boot>");
     ReplicaId rid = pid<ReplicaId>(args[1]);
     WorkerId w = pid<WorkerId>(args[2]);
     WorkerBootId b = pid<WorkerBootId>(args[3]);
-    auto r = ctrl.drain_replica(rid, w, b, 0);
-    std::cout << (r.ok() ? "ok" : r.message) << "\n";
-    save_state(ctrl);
-    return r.ok() ? 0 : 1;
+    return finish(ctrl, ctrl.drain_replica(rid, w, b, 0));
   }
 
   // failover <set> <failed-replica> [reason]
   if (cmd == "failover") {
+    need(args, 2, "failover <set> <failed-replica> [reason]");
     ReplicaSetId set = pid<ReplicaSetId>(args[1]);
     ReplicaId failed = pid<ReplicaId>(args[2]);
     std::string reason = args.size() > 3 ? args[3] : "failover";
@@ -307,19 +371,17 @@ int main(int argc, char** argv) {
       auto wit = ctrl.workers().find(rs->worker_id);
       if (wit != ctrl.workers().end()) ensure_ready(ctrl, rid, wit->second.worker_id, wit->second.boot_id);
     }
-    auto r = ctrl.trigger_failover(set, failed, reason, 0, 0);
-    std::cout << (r.ok() ? "ok" : r.message) << "\n";
-    save_state(ctrl);
-    return r.ok() ? 0 : 1;
+    return finish(ctrl, ctrl.trigger_failover(set, failed, reason, 0, 0));
   }
 
   // explain-servable <replica> : print every authority factor.
   if (cmd == "explain-servable") {
+    need(args, 1, "explain-servable <replica>");
     ReplicaId rid = pid<ReplicaId>(args[1]);
     auto d = ctrl.servable(rid);
-    if (g_json) std::cout << "{\n";
+    if (g_json) open_object();
     out("replica", rid.str()); out("eligible", d.eligible ? "1" : "0"); out("rejection", d.rejection);
-    if (g_json) std::cout << "\"factors\":[";
+    if (g_json) { member("factors"); std::cout << "["; }
     for (std::size_t i = 0; i < d.factors.size(); ++i) {
       const auto& f = d.factors[i];
       if (g_json) { if (i) std::cout << ","; std::cout << "{\"name\":\"" << jesc(f.name) << "\",\"ok\":" << (f.satisfied?"1":"0") << ",\"detail\":\"" << jesc(f.detail) << "\"}"; }
@@ -331,6 +393,7 @@ int main(int argc, char** argv) {
 
   // explain-placement <set> : run the placement engine over registered workers.
   if (cmd == "explain-placement") {
+    need(args, 1, "explain-placement <set>");
     ReplicaSetId set = pid<ReplicaSetId>(args[1]);
     const ReplicaSetState* setp = ctrl.find_set(set);
     if (setp == nullptr) { std::cout << "unknown set\n"; return 1; }
@@ -346,11 +409,11 @@ int main(int argc, char** argv) {
     }
     PlacementEngine eng(7);
     auto d = eng.place(*setp, hosts, {});
-    if (g_json) std::cout << "{\n";
+    if (g_json) open_object();
     out("placed", d.placed ? "1" : "0"); out("note", d.note);
     if (!d.placed) { if (g_json) std::cout << "}\n"; return 1; }
     out("chosen_worker", d.chosen.worker_id.str()); out("chosen_host", d.chosen.host);
-    if (g_json) std::cout << "\"candidates\":[";
+    if (g_json) { member("candidates"); std::cout << "["; }
     for (std::size_t i = 0; i < d.candidates.size(); ++i) {
       const auto& c = d.candidates[i];
       if (g_json) { if (i) std::cout << ","; std::cout << "{\"worker\":\"" << jesc(c.host.worker_id.str()) << "\",\"eligible\":" << (c.eligible?"1":"0") << ",\"score\":" << c.total << ",\"rejection\":\"" << jesc(c.rejection) << "\"}"; }
@@ -397,23 +460,19 @@ int main(int argc, char** argv) {
   }
 
   if (cmd == "snapshot-save") {
+    need(args, 1, "snapshot-save <file>");
     std::string path = args[1];
     auto bytes = make_snapshot(ctrl);
-    FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) { std::cout << "cannot open\n"; return 1; }
-    std::fwrite(bytes.data(), 1, bytes.size(), f); std::fclose(f);
+    if (!write_file(path, bytes)) { std::cout << "cannot write " << path << "\n"; return 1; }
     std::cout << "saved " << bytes.size() << " bytes to " << path << "\n";
     return 0;
   }
 
   if (cmd == "snapshot-recover") {
+    need(args, 1, "snapshot-recover <file>");
     std::string path = args[1];
     std::vector<std::uint8_t> bytes;
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) { std::cout << "cannot open\n"; return 1; }
-    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-    bytes.resize(static_cast<std::size_t>(n));
-    std::fread(bytes.data(), 1, bytes.size(), f); std::fclose(f);
+    if (!read_file(path, bytes)) { std::cout << "cannot read " << path << "\n"; return 1; }
     std::string err;
     bool ok = recover_into(bytes, ctrl, &err);
     std::cout << (ok ? "recovered\n" : ("recover failed: " + err + "\n"));
@@ -422,4 +481,13 @@ int main(int argc, char** argv) {
 
   std::cout << "unknown command: " << cmd << "\n";
   return 1;
+}
+
+int main(int argc, char** argv) {
+  try {
+    return run(argc, argv);
+  } catch (const std::exception& e) {
+    std::cerr << "replicafabric-cli: " << e.what() << "\n";
+    return 2;
+  }
 }

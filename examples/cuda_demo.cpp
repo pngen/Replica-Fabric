@@ -48,5 +48,6 @@ int main() {
   if (!teardown.ok) return 1;
 
   std::printf("CUDA DEMO: PASSED\n");
+  std::fflush(stdout);
   return 0;
 }

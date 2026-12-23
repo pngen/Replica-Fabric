@@ -481,7 +481,7 @@ RF_TEST_CASE(controller_failover_requires_current_candidate) {
   const ReplicaState* rs = ctrl.find_replica(stale.id);
   RF_REQUIRE(rs != nullptr);
   RF_CHECK(!rs->serving_eligible);
-  RF_CHECK(rs->promotion == PromotionState::STANDBY);
+  RF_CHECK(rs->lifecycle == ReplicaLifecycle::FAILED);
   // The audit record states the role the replacement was actually promoted from.
   RF_REQUIRE(!ctrl.promotions().empty());
   RF_CHECK(ctrl.promotions().back().replica_id == fresh.id);
@@ -500,27 +500,31 @@ RF_TEST_CASE(controller_superseded_boot_evidence_rejected) {
 
   // Worker restarts under a new boot identity; the old process's messages follow.
   RF_CHECK(ctrl.register_worker(make_worker(h.w, wbid(), nid(), "host"), 0, 0).ok());
+  const ReplicaState after_restart = *ctrl.find_replica(h.id);
   RF_CHECK(ctrl.warm_replica(h.id, full_warm(), h.w, h.b, 0).rejected());
   RF_CHECK(report(ctrl, h.id, h.w, h.b).rejected());
   RF_CHECK(ctrl.report_readiness(h.id, all_ready(), h.w, h.b, 0).rejected());
   RF_CHECK(ctrl.promote_replica(h.id, PromotionState::PRIMARY, h.w, h.b, 0, 0).rejected());
   const ReplicaState* r = ctrl.find_replica(h.id);
   RF_REQUIRE(r != nullptr);
-  RF_CHECK(r->lifecycle == ReplicaLifecycle::STARTING);
+  RF_CHECK(*r == after_restart);
+  RF_CHECK(r->lifecycle == ReplicaLifecycle::FAILED);
   RF_CHECK(r->warmth == WarmthState::COLD);
-  RF_CHECK(r->health == HealthState::STARTING);
+  RF_CHECK(r->health == HealthState::FAILED);
   RF_CHECK(r->readiness == ReadinessState::UNKNOWN);
   RF_CHECK(!r->serving_eligible);
 
   // Worker is no longer registered at all.
   RF_CHECK(ctrl.unregister_worker(gone.w).ok());
+  const ReplicaState after_loss = *ctrl.find_replica(gone.id);
   RF_CHECK(ctrl.warm_replica(gone.id, full_warm(), gone.w, gone.b, 0).rejected());
   RF_CHECK(report(ctrl, gone.id, gone.w, gone.b).rejected());
   RF_CHECK(ctrl.report_readiness(gone.id, all_ready(), gone.w, gone.b, 0).rejected());
   const ReplicaState* g = ctrl.find_replica(gone.id);
   RF_REQUIRE(g != nullptr);
-  RF_CHECK(g->lifecycle == ReplicaLifecycle::STARTING);
-  RF_CHECK(g->health == HealthState::STARTING);
+  RF_CHECK(*g == after_loss);
+  RF_CHECK(g->lifecycle == ReplicaLifecycle::FAILED);
+  RF_CHECK(g->health == HealthState::FAILED);
   RF_CHECK(g->readiness == ReadinessState::UNKNOWN);
 }
 
@@ -713,4 +717,152 @@ RF_TEST_CASE(controller_rejected_failure_leaves_replica_untouched) {
   RF_CHECK(*after == before);
   RF_CHECK(after->lifecycle == ReplicaLifecycle::RETIRED);
   RF_CHECK(after->health == HealthState::HEALTHY);
+}
+
+// Every live replica of a lost worker process fails, whatever step it was in,
+// so that it can be provisioned again and no longer blocks its place.
+RF_TEST_CASE(controller_worker_loss_fails_every_live_replica) {
+  for (const bool restart : {true, false}) {
+    ReplicaSetController ctrl(21);
+    const ReplicaSetState set = new_set(2);
+    RF_CHECK(ctrl.create_replica_set(set, epoch()).ok());
+    const Hosted starting = started_replica(ctrl, set);
+    const Hosted ready = ready_replica(ctrl, set);
+    for (const Hosted& h : {starting, ready}) {
+      WorkerBootId boot = wbid();
+      if (restart) {
+        RF_CHECK(ctrl.register_worker(make_worker(h.w, boot, nid(), "host"), 0, 0).ok());
+      } else {
+        RF_CHECK(ctrl.unregister_worker(h.w).ok());
+      }
+      RF_CHECK(ctrl.find_replica(h.id)->lifecycle == ReplicaLifecycle::FAILED);
+      RF_CHECK(ctrl.find_replica(h.id)->health == HealthState::FAILED);
+      if (!restart) RF_CHECK(ctrl.register_worker(make_worker(h.w, boot, nid(), "host"), 0, 0).ok());
+      const DeviceCapability dev{AcceleratorKind::CUDA, "cuda:0", {12, 0}, 32ULL * 1024 * 1024 * 1024};
+      RF_CHECK(ctrl.provision_replica(h.id, set.id, h.w, make_compat(set), dev, 1024, 0, 0).ok());
+      RF_CHECK(ctrl.find_replica(h.id)->boot_id == boot);
+    }
+  }
+}
+
+// A boot identity that a newer one replaced cannot register again and take the
+// worker back; null identities are refused.
+RF_TEST_CASE(controller_replaced_boot_cannot_register_again) {
+  ReplicaSetController ctrl(22);
+  const ReplicaSetState set = new_set(2);
+  RF_CHECK(ctrl.create_replica_set(set, epoch()).ok());
+  const WorkerId w = wid();
+  const WorkerBootId old_boot = wbid();
+  RF_CHECK(ctrl.register_worker(make_worker(w, old_boot, nid(), "host"), 0, 0).ok());
+  const WorkerBootId new_boot = wbid();
+  RF_CHECK(ctrl.register_worker(make_worker(w, new_boot, nid(), "host"), 0, 0).ok());
+  RF_CHECK(ctrl.register_worker(make_worker(w, old_boot, nid(), "host"), 0, 0).rejected());
+  RF_CHECK(ctrl.find_worker(w)->boot_id == new_boot);
+  // The same incarnation may come back after its connection was lost.
+  RF_CHECK(ctrl.unregister_worker(w).ok());
+  RF_CHECK(ctrl.register_worker(make_worker(w, new_boot, nid(), "host"), 0, 0).ok());
+
+  RF_CHECK(ctrl.register_worker(make_worker(w, WorkerBootId(), nid(), "host"), 0, 0).status == OpStatus::INVALID);
+  RF_CHECK(ctrl.register_worker(make_worker(WorkerId(), wbid(), nid(), "host"), 0, 0).status == OpStatus::INVALID);
+  RF_CHECK(ctrl.find_worker(w)->boot_id == new_boot);
+}
+
+// Work that was active when its worker was lost is recorded as ambiguous, also
+// when the worker had already restarted before the failover.
+RF_TEST_CASE(controller_lost_work_is_ambiguous) {
+  for (const bool restart : {true, false}) {
+    ReplicaSetController ctrl(23);
+    const ReplicaSetState set = new_set(2);
+    RF_CHECK(ctrl.create_replica_set(set, epoch()).ok());
+    const Hosted a = ready_replica(ctrl, set);
+    const Hosted b = ready_replica(ctrl, set);
+    RF_CHECK(ctrl.begin_request(a.id).rejected());  // not serving yet
+    RF_CHECK(ctrl.promote_replica(a.id, PromotionState::PRIMARY, a.w, a.b, 0, 0).ok());
+    const ReplicaGeneration generation = ctrl.find_replica(a.id)->generation;
+    RF_CHECK(ctrl.begin_request(a.id).ok());
+    RF_CHECK(ctrl.begin_request(a.id).ok());
+    RF_CHECK(ctrl.finish_request(a.id, ReplicaGeneration::random(g_rng)).rejected());
+    RF_CHECK(ctrl.finish_request(a.id, generation).ok());
+    RF_CHECK_EQ(ctrl.find_replica(a.id)->active_requests, 1u);
+    if (restart) {
+      RF_CHECK(ctrl.register_worker(make_worker(a.w, wbid(), nid(), "host"), 0, 0).ok());
+    } else {
+      RF_CHECK(ctrl.unregister_worker(a.w).ok());
+    }
+    RF_CHECK(ctrl.trigger_failover(set.id, a.id, "worker lost", 0, 0).ok());
+    const FailoverRecord& f = ctrl.failovers().back();
+    RF_CHECK(f.replacement == b.id);
+    RF_REQUIRE(f.ambiguous_outcomes.size() == 1u);
+    RF_CHECK(f.ambiguous_outcomes[0] == WorkOutcome::AMBIGUOUS);
+  }
+}
+
+// A drain waits for the requests that were admitted before it.
+RF_TEST_CASE(controller_drain_waits_for_admitted_requests) {
+  ReplicaSetController ctrl(24);
+  const ReplicaSetState set = new_set(2);
+  RF_CHECK(ctrl.create_replica_set(set, epoch()).ok());
+  const Hosted a = ready_replica(ctrl, set);
+  RF_CHECK(ctrl.promote_replica(a.id, PromotionState::PRIMARY, a.w, a.b, 0, 0).ok());
+  const ReplicaGeneration generation = ctrl.find_replica(a.id)->generation;
+  RF_CHECK(ctrl.begin_request(a.id).ok());
+  RF_CHECK(ctrl.drain_replica(a.id, a.w, a.b, 0).ok());
+  RF_CHECK(ctrl.begin_request(a.id).rejected());
+  RF_CHECK(ctrl.complete_drain(a.id, 0, false, 1).rejected());
+  RF_CHECK(ctrl.finish_request(a.id, generation).ok());
+  RF_CHECK(ctrl.finish_request(a.id, generation).rejected());
+  RF_CHECK(ctrl.complete_drain(a.id, 1, false, 1).ok());
+}
+
+// A cold replica is neither made the primary nor chosen by a failover: the
+// serving gate would refuse it while it holds the set's only serving role.
+RF_TEST_CASE(controller_cold_replica_is_not_made_primary) {
+  ReplicaSetController ctrl(25);
+  const ReplicaSetState set = new_set(3);
+  RF_CHECK(ctrl.create_replica_set(set, epoch()).ok());
+  auto ready_but_cold = [&]() {
+    const Hosted h = started_replica(ctrl, set);
+    RF_CHECK(report(ctrl, h.id, h.w, h.b).ok());
+    RF_CHECK(ctrl.report_readiness(h.id, all_ready(), h.w, h.b, 0).ok());
+    return h;
+  };
+  const Hosted cold = ready_but_cold();
+  RF_CHECK(ctrl.find_replica(cold.id)->lifecycle == ReplicaLifecycle::READY);
+  RF_CHECK(ctrl.promote_replica(cold.id, PromotionState::PRIMARY, cold.w, cold.b, 0, 0).rejected());
+  RF_CHECK(ctrl.promote_replica(cold.id, PromotionState::STANDBY, cold.w, cold.b, 0, 0).ok());
+
+  const Hosted a = ready_replica(ctrl, set);
+  const Hosted warm = ready_replica(ctrl, set);
+  RF_CHECK(ctrl.promote_replica(a.id, PromotionState::PRIMARY, a.w, a.b, 0, 0).ok());
+  RF_CHECK(ctrl.trigger_failover(set.id, a.id, "primary failed", 0, 0).ok());
+  RF_CHECK(ctrl.failovers().back().replacement == warm.id);
+  RF_CHECK(ctrl.servable(warm.id).eligible);
+}
+
+// A primary that is quarantined loses its authority for good: another replica
+// can take over, and later good health does not bring the first one back.
+RF_TEST_CASE(controller_quarantine_ends_serving_authority) {
+  ReplicaSetController ctrl(26);
+  const ReplicaSetState set = new_set(2);
+  RF_CHECK(ctrl.create_replica_set(set, epoch()).ok());
+  const Hosted a = ready_replica(ctrl, set);
+  const Hosted b = ready_replica(ctrl, set);
+  RF_CHECK(ctrl.promote_replica(a.id, PromotionState::PRIMARY, a.w, a.b, 0, 0).ok());
+  RF_CHECK(report(ctrl, a.id, a.w, a.b, HealthState::QUARANTINED).ok());
+  RF_CHECK(!ctrl.find_replica(a.id)->serving_eligible);
+  RF_CHECK(ctrl.promote_replica(b.id, PromotionState::PRIMARY, b.w, b.b, 0, 0).ok());
+  RF_CHECK(report(ctrl, a.id, a.w, a.b, HealthState::HEALTHY).ok());
+  RF_CHECK(!ctrl.servable(a.id).eligible);
+  RF_CHECK(ctrl.servable(b.id).eligible);
+}
+
+// The documented rule is 0 < min_healthy <= desired <= max.
+RF_TEST_CASE(controller_set_counts_are_ordered) {
+  ReplicaSetController ctrl(27);
+  ReplicaSetState set = new_set(3);
+  set.desired_count = 1;
+  set.min_healthy = 2;
+  RF_CHECK(ctrl.create_replica_set(set, epoch()).status == OpStatus::INVALID);
+  set.min_healthy = 1;
+  RF_CHECK(ctrl.create_replica_set(set, epoch()).ok());
 }

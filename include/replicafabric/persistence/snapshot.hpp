@@ -61,7 +61,9 @@ std::optional<std::string> validate_recovered_state(const RecoveredState& state)
 
 // Install a validated RecoveredState into a controller. This DOES NOT restore
 // serving authority: serving_eligible is cleared and boot identities are
-// forgotten for every replica.
+// forgotten for every replica, and the controller continues under a fresh random
+// epoch. A worker that registers again with the boot identity the snapshot
+// recorded takes its replicas back in STARTING.
 void install_recovered_state(const RecoveredState& state, ReplicaSetController& ctrl);
 
 // One-shot convenience wrappers.

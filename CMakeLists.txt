@@ -62,12 +62,19 @@ if(MSVC)
     RELEASE_POSTFIX "")
 endif()
 
+set(RF_CUDA_FOUND OFF)
 if(RF_ENABLE_CUDA)
-  find_package(CUDAToolkit QUIET)
+  # The compiler is chosen first: FindCUDAToolkit then takes the runtime of the
+  # same toolkit instead of another installed version.
+  include(CheckLanguage)
+  check_language(CUDA)
+  if(CMAKE_CUDA_COMPILER)
+    enable_language(CUDA)
+    find_package(CUDAToolkit QUIET)
+  endif()
   if(CUDAToolkit_FOUND)
     set(RF_CUDA_FOUND ON)
     message(STATUS "Replica Fabric: CUDA toolkit ${CUDAToolkit_VERSION} found")
-    enable_language(CUDA)
     # The CUDA runtime is linked explicitly (CUDA::cudart). The implicit static
     # CUDA runtime would add a second runtime that needs the static CRT.
     set(CMAKE_CUDA_RUNTIME_LIBRARY None)

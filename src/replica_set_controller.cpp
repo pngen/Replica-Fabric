@@ -24,30 +24,65 @@ ReplicaSetGeneration ReplicaSetController::fresh_set_generation() {
 }
 PlacementId ReplicaSetController::fresh_placement() { return random_id<PlacementId>(); }
 
+void ReplicaSetController::renew_authority() {
+  std::random_device rd;
+  std::seed_seq seed{rd(), rd(), rd(), rd(), rd(), rd(), rd(), rd()};
+  std::lock_guard<std::mutex> lk(mu_);
+  rng_.seed(seed);
+  epoch_ = random_id<CoordinatorEpoch>();
+  retired_boots_.clear();
+}
+
+namespace {
+// The process that hosted the replica is gone. active_requests is kept: the
+// outcome of that work is unknown until a failover records it.
+void lose_worker(ReplicaState& r, const char* reason) {
+  r.serving_eligible = false;
+  r.health = HealthState::FAILED;
+  r.health_record.state = HealthState::FAILED;
+  r.health_record.reason = reason;
+  r.lifecycle = ReplicaLifecycle::FAILED;
+  r.promotion = PromotionState::NOT_PROMOTED;
+  r.role = ReplicaRole::NONE;
+  r.reserved_capacity = 0;
+}
+}  // namespace
+
 // ---------------------------------------------------------------------------
 // Workers
 // ---------------------------------------------------------------------------
 OpResult ReplicaSetController::register_worker(const WorkerRegistration& wr, MonotonicNs,
                                                WallNs) {
+  if (wr.worker_id.is_null() || wr.boot_id.is_null()) {
+    return OpResult::invalid("worker and boot identities must not be null");
+  }
   std::lock_guard<std::mutex> lk(mu_);
-  auto it = workers_.find(wr.worker_id);
-  const bool restart = (it != workers_.end() && it->second.boot_id != wr.boot_id);
-  if (restart) {
-    // The worker restarted with a fresh boot id. Any replica it previously
-    // hosted that held serving authority is now stale and must be failed.
-    for (auto& [rid, r] : replicas_) {
-      if (r.worker_id == wr.worker_id && r.lifecycle == ReplicaLifecycle::SERVING) {
-        r.serving_eligible = false;
-        r.health = HealthState::FAILED;
-        r.health_record.state = HealthState::FAILED;
-        r.health_record.reason = "worker restarted under a new boot identity";
-        r.lifecycle = ReplicaLifecycle::FAILED;
-        r.promotion = PromotionState::NOT_PROMOTED;
-        r.role = ReplicaRole::NONE;
-        r.active_requests = 0;
-        (void)rid;
+  const auto retired = retired_boots_.find(wr.worker_id);
+  if (retired != retired_boots_.end() && retired->second.count(wr.boot_id) != 0) {
+    return OpResult::rejected("stale worker boot identity: replaced by a newer one");
+  }
+  const auto it = workers_.find(wr.worker_id);
+  const bool known_boot = (it != workers_.end() && it->second.boot_id == wr.boot_id);
+  if (it != workers_.end() && !known_boot) retired_boots_[wr.worker_id].insert(it->second.boot_id);
+  for (auto& [rid, r] : replicas_) {
+    (void)rid;
+    if (r.worker_id != wr.worker_id || r.boot_id == wr.boot_id) continue;
+    if (!can_transition(r.lifecycle, ReplicaLifecycle::FAILED)) continue;
+    if (known_boot && r.boot_id.is_null()) {
+      // Recovery forgot the boot identity and this is the incarnation the
+      // snapshot recorded. It keeps its replicas but must warm them and prove
+      // health and readiness again before any of them can be promoted.
+      r.boot_id = wr.boot_id;
+      r.coordinator_epoch = epoch_;
+      r.health_generation = random_id<HealthGeneration>();
+      if (r.lifecycle == ReplicaLifecycle::WARMING || r.lifecycle == ReplicaLifecycle::READY ||
+          r.lifecycle == ReplicaLifecycle::SERVING) {
+        r.lifecycle = ReplicaLifecycle::STARTING;
       }
+      continue;
     }
+    // Every live replica of another incarnation went down with that process.
+    lose_worker(r, "worker restarted under a new boot identity");
   }
   workers_[wr.worker_id] = wr;
   return OpResult::ok("worker registered (boot " + wr.boot_id.str() + ")");
@@ -59,20 +94,9 @@ OpResult ReplicaSetController::unregister_worker(WorkerId worker_id) {
     return OpResult::rejected("unknown worker");
   }
   for (auto& [rid, r] : replicas_) {
-    if (r.worker_id == worker_id) {
-      const bool had_authority =
-          (r.serving_eligible || r.lifecycle == ReplicaLifecycle::SERVING ||
-           r.lifecycle == ReplicaLifecycle::READY || r.lifecycle == ReplicaLifecycle::DRAINING);
-      if (had_authority) {
-        r.serving_eligible = false;
-        r.health = HealthState::FAILED;
-        r.health_record.state = HealthState::FAILED;
-        r.health_record.reason = "worker disconnected";
-        r.lifecycle = ReplicaLifecycle::FAILED;
-        r.promotion = PromotionState::NOT_PROMOTED;
-        r.role = ReplicaRole::NONE;
-      }
-      (void)rid;
+    (void)rid;
+    if (r.worker_id == worker_id && can_transition(r.lifecycle, ReplicaLifecycle::FAILED)) {
+      lose_worker(r, "worker disconnected");
     }
   }
   workers_.erase(worker_id);
@@ -94,7 +118,7 @@ OpResult ReplicaSetController::create_replica_set(const ReplicaSetState& set, Co
     return OpResult::rejected("replica set already exists");
   }
   if (set.max_replicas == 0 || set.desired_count == 0 || set.min_healthy == 0 ||
-      set.min_healthy > set.max_replicas || set.desired_count > set.max_replicas) {
+      set.min_healthy > set.desired_count || set.desired_count > set.max_replicas) {
     return OpResult::invalid(
         "replica set counts invalid (desired/min_healthy/max must satisfy 0 < min <= desired <= max)");
   }
@@ -291,6 +315,7 @@ OpResult ReplicaSetController::warm_replica(ReplicaId replica_id, const WarmingR
   if (!worker_incarnation_current(workers_, r, worker, boot)) {
     return OpResult::rejected("stale worker boot identity");
   }
+  if (r.coordinator_epoch != epoch_) return OpResult::rejected("stale coordinator epoch");
   const auto sit = sets_.find(r.set_id);
   if (sit == sets_.end()) return OpResult::rejected("unknown replica set");
   if (!can_transition(r.lifecycle, ReplicaLifecycle::WARMING) &&
@@ -346,9 +371,8 @@ OpResult ReplicaSetController::report_health(ReplicaId replica_id, const HealthE
     r.health_record.consecutive_failures = 0;
   }
   // Serving eligibility only ever survives under a fresh authority round.
-  // If the replica became unhealthy/failed while serving, strip authority.
-  if (r.serving_eligible &&
-      (ev.state == HealthState::FAILED || ev.state == HealthState::UNHEALTHY)) {
+  // If the replica stopped working while serving, strip authority.
+  if (r.serving_eligible && ev.state != HealthState::HEALTHY && ev.state != HealthState::DEGRADED) {
     r.serving_eligible = false;
     r.role = ReplicaRole::SECONDARY;
     r.promotion = PromotionState::STANDBY;
@@ -459,6 +483,9 @@ OpResult ReplicaSetController::promote_replica(ReplicaId replica_id, PromotionSt
   const PromotionState from = r.promotion;
   if (target == PromotionState::PRIMARY) {
     if (!ready_to_promote(r)) return OpResult::rejected("cannot promote a non-ready replica to PRIMARY");
+    // The serving gate admits only a warm replica; a cold primary would hold the
+    // set's one serving role and serve nothing.
+    if (r.warmth != WarmthState::WARM) return OpResult::rejected("replica is not warm");
     // Exactly one primary holds serving authority per replica set. The current
     // primary must be drained, failed or failed over before another is promoted.
     for (const auto& [other_id, other] : replicas_) {
@@ -675,7 +702,7 @@ OpResult ReplicaSetController::trigger_failover(ReplicaSetId set_id, ReplicaId f
     if (retained) break;
     if (r.set_id != set_id || rid == failed_replica) continue;
     if (!(r.lifecycle == ReplicaLifecycle::READY || r.lifecycle == ReplicaLifecycle::SERVING)) continue;
-    if (r.readiness != ReadinessState::READY) continue;
+    if (r.readiness != ReadinessState::READY || r.warmth != WarmthState::WARM) continue;
     if (r.health != HealthState::HEALTHY && r.health != HealthState::DEGRADED) continue;
     if (!check_compatibility(set.compatibility, r.compatibility).compatible) continue;  // incompatible
     if (r.placement != PlacementState::ASSIGNED) continue;
@@ -754,6 +781,7 @@ OpResult ReplicaSetController::trigger_failover(ReplicaSetId set_id, ReplicaId f
   f.completed_mono = mono;
   f.generation_preserved = pol.preserve_generation;
   if (fr.active_requests > 0) f.ambiguous_outcomes.push_back(WorkOutcome::AMBIGUOUS);
+  fr.active_requests = 0;  // surfaced in the record
   f.reason = reason + (retained ? "; primary " + chosen.str() + " retained"
                                 : "; promoted " + chosen.str());
   failovers_.push_back(std::move(f));
@@ -825,8 +853,30 @@ WorkerBootId ReplicaSetController::current_boot_for(const ReplicaId& replica_id)
   return wit->second.boot_id;
 }
 
+OpResult ReplicaSetController::begin_request(ReplicaId replica_id) {
+  std::lock_guard<std::mutex> lk(mu_);
+  const ServingAuthorityDecision gate = servable_locked(replica_id);
+  if (!gate.eligible) return OpResult::rejected("replica may not serve: " + gate.rejection);
+  ++replicas_.at(replica_id).active_requests;
+  return OpResult::ok("request admitted");
+}
+
+OpResult ReplicaSetController::finish_request(ReplicaId replica_id, ReplicaGeneration generation) {
+  std::lock_guard<std::mutex> lk(mu_);
+  const auto it = replicas_.find(replica_id);
+  if (it == replicas_.end()) return OpResult::rejected("unknown replica");
+  if (it->second.generation != generation) return OpResult::rejected("stale replica generation");
+  if (it->second.active_requests == 0) return OpResult::rejected("replica has no active request");
+  --it->second.active_requests;
+  return OpResult::ok("request finished");
+}
+
 ServingAuthorityDecision ReplicaSetController::servable(ReplicaId replica_id) const {
   std::lock_guard<std::mutex> lk(mu_);
+  return servable_locked(replica_id);
+}
+
+ServingAuthorityDecision ReplicaSetController::servable_locked(ReplicaId replica_id) const {
   auto it = replicas_.find(replica_id);
   if (it == replicas_.end()) {
     ServingAuthorityDecision d;

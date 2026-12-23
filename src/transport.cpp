@@ -3,6 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 
 #include <array>
 #include <cstring>
@@ -10,7 +11,7 @@
 namespace replicafabric {
 
 namespace {
-constexpr std::uint32_t kMaxFrame = 16u * 1024u * 1024u;  // 16 MiB
+constexpr std::uint32_t kMaxFrame = kMaxFrameBytes;
 bool g_ws_init = false;
 }
 
@@ -54,6 +55,29 @@ void TcpConnection::set_timeout_ms(int ms) {
   ::setsockopt(static_cast<SOCKET>(sock_), SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&t), sizeof(t));
 }
 
+void TcpConnection::set_send_timeout_ms(int ms) {
+  if (!valid()) return;
+  const DWORD t = static_cast<DWORD>(ms);
+  ::setsockopt(static_cast<SOCKET>(sock_), SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&t), sizeof(t));
+}
+
+bool TcpConnection::readable(int ms) const {
+  if (!valid()) return false;
+  fd_set set;
+  FD_ZERO(&set);
+  FD_SET(static_cast<SOCKET>(sock_), &set);
+  timeval tv{};
+  tv.tv_sec = ms / 1000;
+  tv.tv_usec = (ms % 1000) * 1000;
+  return ::select(0, &set, nullptr, nullptr, &tv) > 0;
+}
+
+void TcpConnection::shutdown_both() {
+  if (!valid()) return;
+  ::shutdown(static_cast<SOCKET>(sock_), SD_BOTH);
+  ::CancelIoEx(reinterpret_cast<HANDLE>(sock_), nullptr);
+}
+
 bool TcpConnection::connect_to(const std::string& host, std::uint16_t port) {
   if (!tcp_init()) return false;
   struct addrinfo hints;
@@ -77,16 +101,18 @@ bool TcpConnection::connect_to(const std::string& host, std::uint16_t port) {
   return false;
 }
 
-bool TcpConnection::listen_on(std::uint16_t port) {
+bool TcpConnection::listen_on(std::uint16_t port, const std::string& address) {
   if (!tcp_init()) return false;
-  SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (s == INVALID_SOCKET) return false;
-  BOOL reuse = TRUE;
-  ::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_addr.s_addr = htonl(INADDR_ANY);
   addr.sin_port = htons(port);
+  if (!address.empty() && ::inet_pton(AF_INET, address.c_str(), &addr.sin_addr) != 1) return false;
+  SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (s == INVALID_SOCKET) return false;
+  // On Windows SO_REUSEADDR would let a second coordinator take the same port.
+  BOOL exclusive = TRUE;
+  ::setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
   if (::bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
     ::closesocket(s);
     return false;
